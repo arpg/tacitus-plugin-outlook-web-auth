@@ -6,6 +6,12 @@ from localStorage: the token you would copy from the developer tools. It
 writes it to auth/manual_token.txt, which auth_sources.manual_token hands
 to EA core.
 
+Outlook's page gives out the token it has until about 5 minutes before the
+expiry. So a harvest that finds the current token still in the page's cache
+removes that one entry and loads the page again. The page then gets a new
+token with the sign-in it keeps. The sign-in entries stay, and the token
+file changes only when a token with a later expiry is in hand.
+
 First run: a visible browser, for one SSO sign-in (`outlook_web.py login`).
 After that: headless, on the SSO cookies (about 90 days), from the owner
 cron job every 30 minutes (`outlook_web.py refresh`).
@@ -18,6 +24,8 @@ directory above it). Token files go through owner_trust, from EA core.
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import stat
 import sys
 import time
@@ -29,7 +37,11 @@ import auth_sources as src
 HERE = Path(__file__).resolve().parent
 OUTLOOK_URL = "https://outlook.office365.com/mail/"
 PROFILE_NAME = "playwright-outlook"
+RETRY_SECS = 5               # between two reads of the page's token cache
 MIN_REMAINING_SECS = 300     # a harvested token must have more than this left
+RENEW_BELOW_SECS = 7200      # ask for a new token from here on: 4 runs of the 30-minute job
+ALERT_BELOW_SECS = 2700      # a failed run is a log line above this. One run always falls
+                             # between 15 and 45 minutes before the expiry
 SSO_WARN_DAYS = 7            # warn when the SSO cookies expire within this many days
 LOG_NAME = "outlook-web-auth.log"
 CHROME_EPOCH_OFFSET = 11644473600   # seconds from 1601-01-01 to 1970-01-01
@@ -54,7 +66,17 @@ def _log(msg: str) -> None:
 
 
 def _cmd(verb: str) -> str:
-    return f"python3 {HERE / 'outlook_web.py'} {verb}"
+    """The command to run by hand. A shell has no EA_CORE_DIR; the cron job does."""
+    core = os.environ.get("EA_CORE_DIR", "").strip()
+    env = f"EA_CORE_DIR={shlex.quote(core)} " if core else ""
+    return f"{env}python3 {HERE / 'outlook_web.py'} {verb}"
+
+
+def _expiry(token: str) -> float:
+    try:
+        return float(src.decode_jwt_payload(token).get("exp") or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def validate_token(token: str) -> tuple[bool, str]:
@@ -301,55 +323,113 @@ def check_sso_cookie_expiry() -> int | None:
 # ── the harvest ───────────────────────────────────────────────────────
 
 # MSAL.js keeps tokens in localStorage with credentialType=AccessToken.
-# Scan every key, find access tokens with useful scopes, and return the
-# best one (Graph audience before Outlook audience).
-_EXTRACT_TOKEN_JS = r"""
+_READ_TOKENS_JS = r"""
 () => {
-    let best = null;
-    let bestPriority = -1;
-    let allAudiences = [];
-
+    const tokens = [];
     for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (!key) continue;
+        let val;
+        try { val = JSON.parse(localStorage.getItem(localStorage.key(i))); } catch(e) { continue; }
+        if (!val || val.credentialType !== 'AccessToken' || !val.secret) continue;
+        tokens.push({secret: val.secret, target: val.target || ''});
+    }
+    return {tokens: tokens, count: localStorage.length};
+}
+"""
+
+# Removes the access tokens with these exact secrets and nothing else.
+_REMOVE_TOKENS_JS = r"""
+(secrets) => {
+    for (const key of Object.keys(localStorage)) {
         let val;
         try { val = JSON.parse(localStorage.getItem(key)); } catch(e) { continue; }
-        if (!val || val.credentialType !== 'AccessToken' || !val.secret) continue;
-
-        const target = (val.target || '').toLowerCase();
-        allAudiences.push(target.substring(0, 80));
-
-        // Tokens with Mail or Calendar scopes are the ones needed; a Graph
-        // token without them is no use.
-        const hasMailScopes = /mail\.(read|readwrite|send)/i.test(target);
-        const hasCalScopes = /calendars\.(read|readwrite)/i.test(target);
-        const hasUsefulScopes = hasMailScopes || hasCalScopes;
-
-        let priority = 0;
-        if (hasUsefulScopes && target.includes('graph.microsoft.com')) {
-            priority = 4;  // Graph API with mail scopes
-        } else if (hasUsefulScopes && target.includes('outlook.office.com')) {
-            priority = 3;  // Outlook REST with mail scopes
-        } else if (hasUsefulScopes) {
-            priority = 2;  // mail scopes, another audience
-        } else if (target.includes('graph.microsoft.com') || target.includes('outlook.office.com')) {
-            priority = 1;  // the right service, no mail scopes
-        }
-
-        if (priority > bestPriority) {
-            bestPriority = priority;
-            best = {token: val.secret, target: target.substring(0, 120), priority: priority,
-                    hasMailScopes: hasMailScopes, hasCalScopes: hasCalScopes};
+        if (val && val.credentialType === 'AccessToken' && secrets.includes(val.secret)) {
+            localStorage.removeItem(key);
         }
     }
-
-    return {best: best, audiences: allAudiences, count: localStorage.length};
 }
 """
 
 
+def token_access(token: str, target: str = "") -> tuple[int, int, int]:
+    """(mail, service, calendar): 1 or 0 for mail and for calendar scopes,
+    and 2 for Microsoft Graph, 1 for Outlook REST, 0 for another service.
+    `target` is the cache entry's scope list, for a token that names none."""
+    claims = src.decode_jwt_payload(token)
+    aud = claims.get("aud", "")
+    service = 0 if aud not in src.VALID_AUDIENCES else 1 if aud == src.OUTLOOK_AUDIENCE else 2
+    scopes = str(claims.get("scp") or target).lower()
+    return (int(bool(re.search(r"mail\.(read|send)", scopes))), service,
+            int("calendars.read" in scopes))
+
+
+def pick_token(found: list, current: str = "") -> tuple[str, list]:
+    """(the token to save or "", the tokens the page must let go of).
+
+    A token counts only when it is for Graph or Outlook REST and has mail or
+    calendar scopes. While `current` still works, it must also reach at
+    least what `current` reaches: a page holds Graph tokens for other uses,
+    and one of those must not take its place. A token that expires no later
+    than `current` is not a renewal; it goes on the second list."""
+    needs = token_access(current) if current else (0, 0, 0)
+    good, stale = [], []
+    for entry in found:
+        token = entry["secret"]
+        access = token_access(token, entry.get("target", ""))
+        mail, service, calendar = access
+        if not service or not (mail or calendar) or any(a < n for a, n in zip(access, needs)):
+            continue
+        if current and _expiry(token) <= _expiry(current):
+            stale.append(token)
+            continue
+        valid, reason = validate_token(token)
+        if valid:
+            good.append((access, _expiry(token), token))
+        else:
+            _log(f"  Token found but: {reason}")
+    return (max(good)[2] if good else ""), stale
+
+
+def _at_sign_in(page) -> bool:
+    url = page.url.lower()
+    return "login.microsoftonline.com" in url or "login.live.com" in url
+
+
+def _read_tokens(page, current: str) -> tuple[str, list]:
+    """pick_token on the page's cache. It retries, since the cache can lag
+    the page, and stops at once when it finds `current` still there."""
+    for attempt in range(4):
+        if attempt:
+            time.sleep(RETRY_SECS)
+        _log(f"  Attempt {attempt + 1}/4...")
+        try:
+            result = page.evaluate(_READ_TOKENS_JS)
+        except Exception as e:
+            _log(f"  JS failed: {e}")
+            continue
+        _log(f"  localStorage: {result['count']} keys, "
+             f"audiences: {[t['target'][:80].lower() for t in result['tokens']]}")
+        token, stale = pick_token(result["tokens"], current)
+        if token or stale:
+            return token, stale
+    return "", []
+
+
+def _report_failure(why: str, current: str) -> None:
+    """Tell the person only when little time is left; before that, a log line."""
+    left = _expiry(current) - time.time() if current else 0
+    if left > ALERT_BELOW_SECS:
+        _log(f"{why} The current token stays in use ({int(left / 60)}m left). "
+             f"The next run tries again.")
+        return
+    _log(why)
+    when = f"stops in about {int(left / 60)} minutes" if left >= 60 else "has stopped"
+    slack_alert(f":warning: *Outlook access {when}.* {why}\n"
+                f"At the computer, as the owner: `{_cmd('login')}`")
+
+
 def harvest(visible: bool = False) -> bool:
-    """Open Outlook, read the token from localStorage, save it."""
+    """Open Outlook, read the token from localStorage, save it. True only
+    when a token that expires later than the current one was saved."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -360,7 +440,15 @@ def harvest(visible: bool = False) -> bool:
     if profile is None:
         return False
 
-    token_found = None
+    try:
+        current = current_token()
+    except (OSError, _ot().OwnerTrustError) as e:
+        _log(f"The current token could not be read: {e}")
+        current = ""
+    if _expiry(current) <= time.time():
+        current = ""
+
+    token_found, stale, signed_out = "", [], False
     with sync_playwright() as p:
         _log(f"Launching browser ({'visible' if visible else 'headless'})...")
         context = p.chromium.launch_persistent_context(
@@ -398,15 +486,7 @@ def harvest(visible: bool = False) -> bool:
                     pass
 
             _log(f"Final URL: {page.url[:80]}")
-            url = page.url.lower()
-            if "login.microsoftonline.com" in url or "login.live.com" in url:
-                if not visible:
-                    _log("Redirected to login: the SSO cookies expired. Run login.")
-                    slack_alert(":warning: *Graph API token refresh failed*: the SSO session "
-                                "expired.\nAt the desktop, as the owner: "
-                                f"`{_cmd('login')}`")
-                    context.close()
-                    return False
+            if visible and _at_sign_in(page):
                 _log("On the login page; waiting for you to complete SSO...")
                 try:
                     page.wait_for_url("**/mail/**", timeout=300000)
@@ -414,37 +494,34 @@ def harvest(visible: bool = False) -> bool:
                 except Exception as e:
                     _log(f"SSO wait ended: {e}")
 
-            _log("Extracting tokens from localStorage...")
-            # Retries: the MSAL cache can lag the page.
-            for attempt in range(4):
-                _log(f"  Attempt {attempt + 1}/4...")
+            if not _at_sign_in(page):
+                _log("Extracting tokens from localStorage...")
+                token_found, stale = _read_tokens(page, current)
+            if stale and not token_found:
+                # Once, and by secret: a token the page gets after this stays.
+                _log("  Outlook still has the current token. Asking for a new one...")
+                page.evaluate(_REMOVE_TOKENS_JS, stale)
+                page.reload(wait_until="commit", timeout=60000)
                 try:
-                    result = page.evaluate(_EXTRACT_TOKEN_JS)
+                    page.wait_for_load_state("networkidle", timeout=60000)
                 except Exception as e:
-                    _log(f"  JS failed: {e}")
-                    time.sleep(5)
-                    continue
-                _log(f"  localStorage: {result.get('count', 0)} keys, "
-                     f"audiences: {result.get('audiences', [])}")
-                best = result.get("best")
-                if best and best.get("token"):
-                    valid, reason = validate_token(best["token"])
-                    if valid:
-                        _log(f"  Valid token found! {reason}")
-                        token_found = best["token"]
-                        break
-                    _log(f"  Token found but: {reason}")
-                time.sleep(5)
+                    _log(f"Page load wait ended: {e}")
+                if not _at_sign_in(page):
+                    token_found, _ = _read_tokens(page, current)
+            signed_out = _at_sign_in(page)
         except Exception as e:
             _log(f"Error: {e}")
         finally:
             context.close()
 
     if not token_found:
-        _log("No valid token found in browser storage.")
-        if not visible:
-            slack_alert(":warning: *Graph API token refresh failed*: no valid token in browser "
-                        f"storage.\nAt the desktop, as the owner: `{_cmd('login')}`")
+        why = ("The Outlook sign-in has expired." if signed_out
+               else "Outlook gave no new token: not renewed yet." if current
+               else "Outlook's page has no token to use.")
+        if visible:
+            _log(why)
+        else:
+            _report_failure(why, current)
         return False
 
     _, reason = validate_token(token_found)
@@ -468,16 +545,13 @@ def harvest(visible: bool = False) -> bool:
 
 def refresh(force: bool = False) -> bool:
     """The cron pass: harvest headless, unless the current token still has
-    more than 15 minutes left (or `force`)."""
+    more than RENEW_BELOW_SECS left (or `force`)."""
     if not force:
         token = current_token()
         if token and validate_token(token)[0]:
-            remaining = src.decode_jwt_payload(token).get("exp", 0) - time.time()
-            if remaining > 900:
+            remaining = _expiry(token) - time.time()
+            if remaining > RENEW_BELOW_SECS:
                 _log(f"Token still valid ({int(remaining / 60)}m left), skipping.")
                 return True
-            _log(f"Token only {int(remaining / 60)}m left, refreshing...")
-    ok = harvest(visible=False)
-    if not ok:
-        _log("Headless harvest failed. Run login to sign in again.")
-    return ok
+            _log(f"Token has {int(remaining / 60)}m left, asking for a new one...")
+    return harvest(visible=False)

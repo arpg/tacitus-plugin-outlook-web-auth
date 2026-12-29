@@ -58,9 +58,9 @@ with under 60 seconds left, printing the expiry and the account it
 belonged to. A token it cannot decode at all is used anyway, with a
 warning.
 
-A browser-issued Graph token lasts about an hour and nothing rewrites the
-file for you unless the harvest runs, so this is a bootstrap step, not a
-daily workflow.
+A browser-issued Graph token lasts from about an hour to about a day, and
+nothing rewrites the file for you unless the harvest runs, so this is a
+bootstrap step, not a daily workflow.
 
 ### The browser harvest (no app registration)
 
@@ -85,17 +85,30 @@ EA_CORE_DIR=/opt/ea-system python3 ~/.ea-private/plugins/outlook-web-auth/outloo
 ```
 
 Then add the cron line `ea-plugin.py cron-lines` prints for
-`outlook-web-auth`: a headless harvest every 30 minutes, skipped while the
-token has more than 15 minutes left (`refresh --force` harvests anyway).
+`outlook-web-auth`. It runs every 30 minutes and opens no browser while the
+token has more than 2 hours left (`refresh --force` harvests anyway).
+
+From 2 hours before the expiry, each run asks Outlook for a new token, so
+about four runs fit before the old one ends. Outlook's page hands out the
+token it has until about 5 minutes before the expiry. The harvest therefore
+removes that one token from its own browser profile and loads the page
+again, and the page gets a new one with the sign-in it keeps. The refresh
+token and the account entries stay. Your own browser is not touched.
+
+A new token is saved only when it expires later than the current one and
+reaches at least the same mail and calendar access. Any other result is
+`not renewed yet` in the log. The current token then stays in use and the
+next run tries again.
 
 | Component | Lifetime | What happens | Recovery |
 |---|---|---|---|
-| Access token | ~24 hours | API calls return 401 | The next cron run gets a new one |
+| Access token | About 1 hour to about a day, set by Microsoft | From 2 hours before the expiry, each cron run asks for a new one. API calls return 401 only if every run until the expiry fails | The next cron run that gets a token ends the outage |
 | SSO cookies | ~90 days | The headless harvest lands on the sign-in page | Run `login` again |
 
 Alerts (to the EA channel, with the bot's credentials): when a headless
-harvest fails (SSO expired, or no token in storage), and when the SSO
-cookies are within 7 days of expiry.
+harvest fails and the current token has 45 minutes or less left, and when
+the SSO cookies are within 7 days of expiry. A harvest that fails earlier
+is a line in the log.
 
 `GRAPH_AUTH_METHOD=playwright` in `~/.ea/.env` is no longer read by the
 core; the auth source applies whatever the method. Leave it, or remove it.
@@ -158,6 +171,10 @@ only through owner_trust's checked descriptors, from a private copy.
               └───────────────┬────────────────┘
                               │
               ┌───────────────▼──────────────┐
+              │ Over 2 hours left: stop here │
+              └───────────────┬──────────────┘
+                              │
+              ┌───────────────▼──────────────┐
               │ Playwright (headless Chrome) │
               │  persistent browser context  │
               │  reuses SSO cookies (~90d)   │
@@ -174,9 +191,17 @@ only through owner_trust's checked descriptors, from a private copy.
               │ localStorage via JavaScript  │
               └───────────────┬──────────────┘
                               │
+              ┌───────────────▼──────────────┐
+              │ Still the current token:     │
+              │ remove it, load the page     │
+              │ again, read the cache again  │
+              └───────────────┬──────────────┘
+                              │
                    ┌──────────▼─────────┐
                    │ Validate JWT:      │
                    │ - correct audience │
+                   │ - mail or calendar │
+                   │ - later expiry     │
                    │ - >5 min remaining │
                    └──────────┬─────────┘
                               │
@@ -221,7 +246,9 @@ EA_CORE_DIR=/path/to/tacitus python3 -m pytest -q -p no:cacheprovider tests
 The tests use made-up tokens, a scratch EA tree and a scratch
 owner-private directory; `test_install.py` installs this working tree
 through EA core's `plugin_install` and has `graph_client.authenticate`
-take the token from it.
+take the token from it. `test_renewal.py` runs the harvest in a headless
+browser against a local page that caches tokens as MSAL.js does; it is
+skipped without Playwright.
 
 ## License
 

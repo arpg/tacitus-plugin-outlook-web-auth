@@ -97,13 +97,13 @@ def manual_token() -> Optional[str]:
     the reason on stderr. A token that cannot be decoded at all is used
     anyway, with a warning.
 
-    Two ways to get one by hand (each lasts about an hour):
+    Two ways to get one by hand (each lasts from about an hour to about a day):
       Browser localStorage: outlook.office.com, DevTools > Application >
         Local Storage > outlook.office.com; an msal.* key whose "target"
         names https://graph.microsoft.com; copy its "secret".
       Network tab: DevTools > Network, filter graph.microsoft.com; copy the
         value after "Authorization: Bearer " from any request.
-    The browser harvest writes the same file every 30 minutes."""
+    The browser harvest renews the same file from 2 hours before the expiry."""
     path = token_file()
     try:
         token = read_token_text(path).strip()
