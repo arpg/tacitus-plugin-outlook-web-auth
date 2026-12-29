@@ -62,12 +62,12 @@ def test_refresh_skips_a_token_with_time_left_and_harvests_otherwise(owner, logs
     runs = []
     monkeypatch.setattr(h, "harvest", lambda visible=False: runs.append(visible) or True)
     path = owner.auth / src.TOKEN_NAME
-    path.write_text(_jwt({"aud": src.GRAPH_AUDIENCE_URL, "exp": int(time.time()) + 3600}))
+    path.write_text(_jwt({"aud": src.GRAPH_AUDIENCE_URL, "exp": int(time.time()) + 3 * 3600}))
     path.chmod(0o600)
     assert outlook_web.main(["refresh"]) == 0 and runs == []
     assert outlook_web.main(["refresh", "--force"]) == 0 and runs == [False]
-    path.write_text(_jwt({"aud": src.GRAPH_AUDIENCE_URL, "exp": int(time.time()) + 600}))
-    assert h.refresh() is True and runs == [False, False]          # under 15 minutes left
+    path.write_text(_jwt({"aud": src.GRAPH_AUDIENCE_URL, "exp": int(time.time()) + 6600}))
+    assert h.refresh() is True and runs == [False, False]          # under 2 hours left
     monkeypatch.setattr(h, "harvest", lambda visible=False: False)
     assert outlook_web.main(["refresh", "--force"]) == 1
 
@@ -77,6 +77,13 @@ def test_harvest_without_playwright_fails_quietly(owner, logs, monkeypatch):
     monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
     assert h.harvest() is False
     assert any("playwright not installed" in m for m in logs)
+
+
+def test_the_command_to_type_carries_the_core_dir(monkeypatch):
+    monkeypatch.setenv("EA_CORE_DIR", "/opt/ea system")
+    assert h._cmd("login").startswith("EA_CORE_DIR='/opt/ea system' python3 ")
+    monkeypatch.delenv("EA_CORE_DIR")
+    assert h._cmd("login").startswith("python3 ")
 
 
 # ── alerts ────────────────────────────────────────────────────────────

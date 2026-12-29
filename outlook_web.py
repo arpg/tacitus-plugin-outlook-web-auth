@@ -2,7 +2,7 @@
 """outlook-web-auth: Graph tokens from Outlook on the web (README.md).
 
     outlook_web.py refresh [--force]   headless harvest, unless the token has
-                                       more than 15 minutes left (owner cron
+                                       more than 2 hours left (owner cron
                                        job, every 30 minutes)
     outlook_web.py login               a visible browser for the SSO sign-in,
                                        then a harvest
@@ -64,7 +64,7 @@ def main(argv=None) -> int:
     if args.cmd == "login":
         h._log("Starting login (visible browser)...")
         ok = h.harvest(visible=True)
-        h._log("Login successful; token saved." if ok else "Login failed.")
+        h._log("Login successful." if ok else "Login did not work: no token was saved.")
         return 0 if ok else 1
     if args.cmd == "check":
         return 0 if h.check_token() else 1
