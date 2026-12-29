@@ -64,7 +64,7 @@ def main(argv=None) -> int:
     if args.cmd == "login":
         h._log("Starting login (visible browser)...")
         ok = h.harvest(visible=True)
-        h._log("Login successful; token saved." if ok else "No new token was saved.")
+        h._log("Login successful." if ok else "Login did not work: no token was saved.")
         return 0 if ok else 1
     if args.cmd == "check":
         return 0 if h.check_token() else 1

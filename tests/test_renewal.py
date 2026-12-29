@@ -15,21 +15,23 @@ import pytest
 
 import auth_sources as src
 import outlook_harvest as h
+import outlook_web
 
 GRAPH = "https://graph.microsoft.com"
 MAIL_AND_CALENDAR = "Mail.ReadWrite Mail.Send Calendars.ReadWrite"
 
 
 def _jwt(minutes: float, scp: str = MAIL_AND_CALENDAR, aud: str = src.GRAPH_AUDIENCE_URL,
-         nonce: int = 0) -> str:
-    claims = {"aud": aud, "exp": int(time.time() + minutes * 60), "scp": scp, "nonce": nonce}
+         **more) -> str:
+    claims = {"aud": aud, "exp": int(time.time() + minutes * 60), "scp": scp, **more}
     body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     return f"eyJhbGciOiJub25lIn0.{body}.sig"
 
 
 def _entry(token: str, scp: str = MAIL_AND_CALENDAR, service: str = GRAPH) -> dict:
+    claims = src.decode_jwt_payload(token)
     return {"credentialType": "AccessToken", "secret": token,
-            "expiresOn": str(int(src.decode_jwt_payload(token)["exp"])),
+            "homeAccountId": claims.get("oid", "made-up"), "expiresOn": str(claims["exp"]),
             "target": " ".join(f"{service}/{s}" for s in scp.split())}
 
 
@@ -46,6 +48,8 @@ def test_only_a_graph_or_outlook_token_with_mail_or_calendar_counts(monkeypatch)
     assert h.pick_token([_entry(rest), _entry(graph), profile]) == (graph, [])
     unnamed = _jwt(60, scp="")                      # the cache entry names the scopes
     assert h.pick_token([_entry(unnamed)]) == (unnamed, [])
+    reads = _entry(_jwt(900, "Mail.Read Calendars.Read"), "Mail.Read Calendars.Read")
+    assert h.pick_token([reads, _entry(rest)]) == (rest, [])       # write and send come first
 
 
 def test_a_renewal_expires_later_and_reaches_no_less(monkeypatch):
@@ -54,8 +58,22 @@ def test_a_renewal_expires_later_and_reaches_no_less(monkeypatch):
     calendar_only = _entry(_jwt(900, "Calendars.Read"), "Calendars.Read")
     rest = _entry(_jwt(900, aud=src.OUTLOOK_AUDIENCE))
     assert h.pick_token([calendar_only, rest, _entry(current)], current) == ("", [current])
+    for scp in ("Mail.Read Calendars.Read", "Mail.ReadBasic Calendars.Read.Shared",
+                "Mail.ReadWrite Calendars.ReadWrite"):
+        assert h.pick_token([_entry(_jwt(900, scp), scp)], current) == ("", [])
     new = _jwt(91)
     assert h.pick_token([_entry(current), _entry(new)], current) == (new, [current])
+    reads = _jwt(90, "Mail.Read Mail.ReadBasic Calendars.Read")    # ReadWrite covers both
+    assert h.pick_token([_entry(new)], reads) == (new, [])
+
+
+@pytest.mark.parametrize("minutes, alerts", [(46, 0), (44, 1), (-5, 1)])
+def test_a_failed_run_alerts_from_45_minutes_before_the_expiry(monkeypatch, minutes, alerts):
+    logs, sent = [], []
+    monkeypatch.setattr(h, "_log", logs.append)
+    monkeypatch.setattr(h, "slack_alert", sent.append)
+    h._report_failure("Made-up reason.", _jwt(minutes))
+    assert len(sent) == alerts and logs[0].startswith("Made-up reason.")
 
 
 # ── the harvest on a page ─────────────────────────────────────────────
@@ -63,17 +81,19 @@ def test_a_renewal_expires_later_and_reaches_no_less(monkeypatch):
 PAGE = """<!doctype html><script>
 const MAIL = /mail\\.read/i, now = () => Date.now() / 1000;
 async function acquire() {
+    const account = JSON.parse(localStorage.getItem('account') || '{}').homeAccountId;
     for (const key of Object.keys(localStorage)) {
         const v = JSON.parse(localStorage.getItem(key));
         if (v.credentialType === 'AccessToken' && MAIL.test(v.target)
-                && Number(v.expiresOn) > now() + 300) return;
+                && v.homeAccountId === account && Number(v.expiresOn) > now() + 300) return;
     }
     const rt = JSON.parse(localStorage.getItem('rt') || 'null');
     if (!rt) return;
     const r = await fetch('/token', {method: 'POST', body: rt.secret});
     if (r.ok) localStorage.setItem('at-mail', JSON.stringify(await r.json()));
+    if (r.status === 401) location.href = '/login.microsoftonline.com/';
 }
-acquire();
+setTimeout(acquire, DELAY);
 </script>"""
 
 
@@ -82,7 +102,7 @@ def outlook(owner, monkeypatch):
     """The page, its token endpoint and a browser profile that has used them."""
     api = pytest.importorskip("playwright.sync_api")
     state = types.SimpleNamespace(new=[], asked=0, loads=0, alerts=[], logs=[],
-                                  file=owner.auth / src.TOKEN_NAME)
+                                  delay=0, failure=503, file=owner.auth / src.TOKEN_NAME)
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, kind, body):
@@ -94,7 +114,8 @@ def outlook(owner, monkeypatch):
 
         def do_GET(self):
             state.loads += self.path == "/mail/"
-            self._send(200, "text/html", PAGE.encode() if self.path == "/mail/" else b"")
+            page = PAGE.replace("DELAY", str(state.delay)) if self.path == "/mail/" else ""
+            self._send(200, "text/html", page.encode())
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
@@ -102,7 +123,7 @@ def outlook(owner, monkeypatch):
             if state.new:
                 self._send(200, "application/json", json.dumps(_entry(state.new.pop(0))).encode())
             else:
-                self._send(503, "text/plain", b"")
+                self._send(state.failure, "text/plain", b"")
 
         def log_message(self, *a):
             pass
@@ -112,6 +133,7 @@ def outlook(owner, monkeypatch):
     base = f"http://127.0.0.1:{server.server_port}"
     monkeypatch.setattr(h, "OUTLOOK_URL", f"{base}/mail/")
     monkeypatch.setattr(h, "RETRY_SECS", 0.2)
+    monkeypatch.setattr(h, "REDIRECT_SECS", 0.5)
     monkeypatch.setattr(h, "_log", state.logs.append)
     monkeypatch.setattr(h, "slack_alert", state.alerts.append)
 
@@ -131,17 +153,17 @@ def outlook(owner, monkeypatch):
         in_profile("(e) => { for (const k in e) localStorage.setItem(k, JSON.stringify(e[k])); }",
                    entries)
 
-    def start(minutes):
+    def start(minutes, **claims):
         """The current token, in the file and in the page's cache, beside a
         later Graph token that reaches no mail."""
-        token = _jwt(minutes)
+        token = _jwt(minutes, **claims)
         state.file.write_text(token + "\n")
         state.file.chmod(0o600)
         cache(**{"at-mail": _entry(token),
                  "at-profile": _entry(_jwt(1400, "User.Read"), "User.Read"),
                  "rt": {"credentialType": "RefreshToken", "secret": "made-up-refresh"},
                  "id": {"credentialType": "IdToken", "secret": "made-up-id"},
-                 "account": {"homeAccountId": "made-up"}})
+                 "account": {"homeAccountId": claims.get("oid", "made-up")}})
         return token
 
     state.start, state.cache = start, cache
@@ -158,7 +180,7 @@ def test_the_page_renews_a_token_with_time_left(outlook):
     assert outlook.file.read_text().strip() == new
     assert (outlook.asked, outlook.loads) == (1, 2)
     assert outlook.keys() == ["account", "at-mail", "at-profile", "id", "rt"]
-    assert any(m.startswith("Token saved to") for m in outlook.logs) and outlook.alerts == []
+    assert any(m.startswith("Token saved") for m in outlook.logs) and outlook.alerts == []
 
 
 def test_a_failed_early_try_keeps_the_token_and_the_next_run_renews(outlook):
@@ -166,7 +188,7 @@ def test_a_failed_early_try_keeps_the_token_and_the_next_run_renews(outlook):
     assert h.refresh() is False
     assert outlook.file.read_text().strip() == old
     assert outlook.alerts == [] and "not renewed yet" in outlook.logs[-1]
-    assert not any(m.startswith("Token saved to") for m in outlook.logs)
+    assert not any(m.startswith("Token saved") for m in outlook.logs)
     assert outlook.keys() == ["account", "at-profile", "id", "rt"]
     outlook.new = [new := _jwt(1440)]
     assert h.refresh() is True and outlook.file.read_text().strip() == new
@@ -200,3 +222,77 @@ def test_an_expired_token_is_replaced(outlook):
     outlook.new = [new := _jwt(1440)]
     assert h.refresh() is True and outlook.file.read_text().strip() == new
     assert outlook.loads == 1
+
+
+def test_an_expired_token_does_not_limit_the_rights_of_the_next(outlook):
+    outlook.start(-5)
+    outlook.new = [new := _jwt(1440, "Mail.Read")]
+    assert h.refresh() is True and outlook.file.read_text().strip() == new
+
+
+def test_a_page_that_renews_a_little_after_it_loads(outlook, monkeypatch):
+    monkeypatch.setattr(h, "RETRY_SECS", 1)
+    outlook.start(90)
+    outlook.delay, outlook.new = 1300, [new := _jwt(1440)]
+    assert h.refresh() is True and outlook.file.read_text().strip() == new
+
+
+@pytest.mark.parametrize("minutes, alerts", [(90, 0), (30, 1)])
+def test_an_expired_sign_in_keeps_the_token(outlook, minutes, alerts):
+    old = outlook.start(minutes)
+    outlook.failure = 401
+    assert h.refresh() is False and outlook.file.read_text().strip() == old
+    assert any(m.startswith("The Outlook sign-in has expired.") for m in outlook.logs)
+    assert len(outlook.alerts) == alerts
+
+
+@pytest.mark.parametrize("minutes", [90, -5])
+def test_the_cron_run_never_takes_the_token_of_another_account(outlook, minutes):
+    outlook.start(minutes, oid="account-a", tid="tenant")
+    outlook.cache(other=_entry(_jwt(1000, oid="account-b", tid="tenant")))
+    outlook.new = [new := _jwt(900, oid="account-a", tid="tenant")]
+    assert h.refresh() is True and outlook.file.read_text().strip() == new
+
+
+def test_a_token_for_another_service_in_the_file_is_no_current_token(outlook):
+    outlook.start(1000)
+    outlook.file.write_text(_jwt(1000, aud="https://other.example.org") + "\n")
+    good = _jwt(70)
+    outlook.cache(**{"at-mail": _entry(good)})
+    assert h.refresh() is True and outlook.file.read_text().strip() == good
+    outlook.file.write_text(_jwt(1000, aud="https://other.example.org") + "\n")
+    outlook.cache(**{"at-mail": _entry(_jwt(1))})
+    assert h.refresh() is False and "has stopped" in outlook.alerts[0]
+
+
+# ── login ─────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def login(outlook, monkeypatch):
+    """`outlook_web.py login` with its window hidden."""
+    from playwright.sync_api import BrowserType
+    launch = BrowserType.launch_persistent_context
+    monkeypatch.setattr(BrowserType, "launch_persistent_context",
+                        lambda self, *a, **kw: launch(self, *a, **{**kw, "headless": True}))
+    return lambda: outlook_web.main(["login"])
+
+
+def test_login_takes_a_new_token_that_expires_before_the_old_one(outlook, login):
+    outlook.start(1380, iat=1000, oid="account-a", tid="tenant")
+    new = _jwt(1260, iat=2000, oid="account-b", tid="tenant")
+    outlook.cache(**{"at-new": _entry(new)})
+    assert login() == 0 and outlook.file.read_text().strip() == new
+    assert "at-new" in outlook.keys() and outlook.asked == 0
+
+
+def test_login_with_the_same_token_on_the_page_is_a_success(outlook, login):
+    old = outlook.start(1000)
+    assert login() == 0 and outlook.file.read_text().strip() == old
+    assert any(m.startswith("The sign-in works.") for m in outlook.logs)
+    assert not any(m.startswith("Token saved") for m in outlook.logs)
+    assert outlook.loads == 1
+
+
+def test_login_with_no_token_on_the_page_fails(outlook, login):
+    outlook.start(-5)
+    assert login() == 1 and outlook.alerts == []

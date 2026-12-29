@@ -95,10 +95,14 @@ removes that one token from its own browser profile and loads the page
 again, and the page gets a new one with the sign-in it keeps. The refresh
 token and the account entries stay. Your own browser is not touched.
 
-A new token is saved only when it expires later than the current one and
-reaches at least the same mail and calendar access. Any other result is
-`not renewed yet` in the log. The current token then stays in use and the
-next run tries again.
+While the current token works, a new one is saved only when it expires
+later, has all the same mail and calendar rights and is for the same
+account. Any other result is `not renewed yet` in the log. The current token
+then stays in use and the next run tries again.
+
+`login` saves the page's token with the most rights, and the newest of those,
+whatever the file holds: a sign-in can follow a password change or go to
+another account. The cron job does not change the account.
 
 | Component | Lifetime | What happens | Recovery |
 |---|---|---|---|
@@ -123,8 +127,8 @@ token. `manual_token()` accepts the Outlook REST audience on purpose, and
 and normalizes the response keys.
 
 1. Run `outlook_web.py login` and sign in to your organization's SSO.
-2. The harvest prefers a Graph token with mail scopes, then an Outlook
-   REST one.
+2. The harvest prefers the token with the most mail rights (read, write,
+   send), then a Graph token over an Outlook REST one.
 3. With `aud: https://outlook.office.com` you are on the REST path:
    everything works except flagged-message detection.
 4. With `aud: https://graph.microsoft.com` you have full Graph access.
@@ -200,7 +204,8 @@ only through owner_trust's checked descriptors, from a private copy.
                    ┌──────────▼─────────┐
                    │ Validate JWT:      │
                    │ - correct audience │
-                   │ - mail or calendar │
+                   │ - same rights      │
+                   │ - same account     │
                    │ - later expiry     │
                    │ - >5 min remaining │
                    └──────────┬─────────┘

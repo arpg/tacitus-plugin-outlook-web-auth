@@ -10,7 +10,8 @@ Outlook's page gives out the token it has until about 5 minutes before the
 expiry. So a harvest that finds the current token still in the page's cache
 removes that one entry and loads the page again. The page then gets a new
 token with the sign-in it keeps. The sign-in entries stay, and the token
-file changes only when a token with a later expiry is in hand.
+file changes only when a token with a later expiry, the same rights and the
+same account is in hand. `login` takes any token the page has.
 
 First run: a visible browser, for one SSO sign-in (`outlook_web.py login`).
 After that: headless, on the SSO cookies (about 90 days), from the owner
@@ -38,6 +39,7 @@ HERE = Path(__file__).resolve().parent
 OUTLOOK_URL = "https://outlook.office365.com/mail/"
 PROFILE_NAME = "playwright-outlook"
 RETRY_SECS = 5               # between two reads of the page's token cache
+REDIRECT_SECS = 10           # how long `login` gives the page to go to the sign-in
 MIN_REMAINING_SECS = 300     # a harvested token must have more than this left
 RENEW_BELOW_SECS = 7200      # ask for a new token from here on: 4 runs of the 30-minute job
 ALERT_BELOW_SECS = 2700      # a failed run is a log line above this. One run always falls
@@ -350,43 +352,70 @@ _REMOVE_TOKENS_JS = r"""
 """
 
 
-def token_access(token: str, target: str = "") -> tuple[int, int, int]:
-    """(mail, service, calendar): 1 or 0 for mail and for calendar scopes,
-    and 2 for Microsoft Graph, 1 for Outlook REST, 0 for another service.
-    `target` is the cache entry's scope list, for a token that names none."""
-    claims = src.decode_jwt_payload(token)
-    aud = claims.get("aud", "")
+def token_rights(token: str, target: str = "") -> set:
+    """The mail.* and calendars.* scopes of a token, with the lesser ones each
+    covers (ReadWrite covers Read, Read covers ReadBasic). `target` is the
+    cache entry's scope list, for a token that names none."""
+    scopes = str(src.decode_jwt_payload(token).get("scp") or target).lower()
+    rights = set(re.findall(r"(?<![^\s/])(?:mail|calendars)\.[a-z.]+", scopes))
+    rights |= {r.replace(".readwrite", ".read") for r in rights}
+    return rights | {re.sub(r"\.read\b", ".readbasic", r) for r in rights}
+
+
+def token_rank(token: str, target: str = "") -> tuple[int, int, int]:
+    """(mail, service, calendar), to compare tokens: 1 each for read, write
+    and send, and 2 for Microsoft Graph, 1 for Outlook REST, 0 for another
+    service."""
+    aud = src.decode_jwt_payload(token).get("aud", "")
     service = 0 if aud not in src.VALID_AUDIENCES else 1 if aud == src.OUTLOOK_AUDIENCE else 2
-    scopes = str(claims.get("scp") or target).lower()
-    return (int(bool(re.search(r"mail\.(read|send)", scopes))), service,
-            int("calendars.read" in scopes))
+    rights = token_rights(token, target)
+
+    def held(*names):
+        return sum(any(r.startswith(n) for r in rights) for n in names)
+    return (held("mail.read", "mail.readwrite", "mail.send"), service,
+            held("calendars.read", "calendars.readwrite"))
 
 
-def pick_token(found: list, current: str = "") -> tuple[str, list]:
+def _other_account(token: str, held: str) -> bool:
+    """True when both tokens name their account and it is not the same one."""
+    a, b = (tuple(src.decode_jwt_payload(t).get(k) for k in ("tid", "oid")) for t in (token, held))
+    return all(a) and all(b) and a != b
+
+
+def pick_token(found: list, current: str = "", held: str = "") -> tuple[str, list]:
     """(the token to save or "", the tokens the page must let go of).
 
     A token counts only when it is for Graph or Outlook REST and has mail or
-    calendar scopes. While `current` still works, it must also reach at
-    least what `current` reaches: a page holds Graph tokens for other uses,
-    and one of those must not take its place. A token that expires no later
-    than `current` is not a renewal; it goes on the second list."""
-    needs = token_access(current) if current else (0, 0, 0)
+    calendar scopes. While `current` still works, it must also have all the
+    mail and calendar rights of `current`: a page holds Graph tokens for
+    other uses, and one of those must not take its place. A token that
+    expires no later than `current` is not a renewal; it goes on the second
+    list. With `held` (the token in the file, also when it has expired), a
+    token of another account does not count."""
+    target = next((e.get("target", "") for e in found if e["secret"] == current), "")
+    needs = token_rights(current, target) if current else set()
+    service = token_rank(current)[1] if current else 0
     good, stale = [], []
     for entry in found:
-        token = entry["secret"]
-        access = token_access(token, entry.get("target", ""))
-        mail, service, calendar = access
-        if not service or not (mail or calendar) or any(a < n for a, n in zip(access, needs)):
+        token, target = entry["secret"], entry.get("target", "")
+        rank = token_rank(token, target)
+        if not rank[1] or not (rank[0] or rank[2]):
+            continue
+        if held and _other_account(token, held):
+            _log("  Token found but: it is for another account")
+            continue
+        if rank[1] < service or not needs <= token_rights(token, target):
             continue
         if current and _expiry(token) <= _expiry(current):
             stale.append(token)
             continue
         valid, reason = validate_token(token)
         if valid:
-            good.append((access, _expiry(token), token))
+            issued = src.decode_jwt_payload(token).get("iat") or 0
+            good.append((rank, issued, _expiry(token), token))
         else:
             _log(f"  Token found but: {reason}")
-    return (max(good)[2] if good else ""), stale
+    return (max(good)[-1] if good else ""), stale
 
 
 def _at_sign_in(page) -> bool:
@@ -394,7 +423,7 @@ def _at_sign_in(page) -> bool:
     return "login.microsoftonline.com" in url or "login.live.com" in url
 
 
-def _read_tokens(page, current: str) -> tuple[str, list]:
+def _read_tokens(page, current: str, held: str) -> tuple[str, list]:
     """pick_token on the page's cache. It retries, since the cache can lag
     the page, and stops at once when it finds `current` still there."""
     for attempt in range(4):
@@ -408,7 +437,7 @@ def _read_tokens(page, current: str) -> tuple[str, list]:
             continue
         _log(f"  localStorage: {result['count']} keys, "
              f"audiences: {[t['target'][:80].lower() for t in result['tokens']]}")
-        token, stale = pick_token(result["tokens"], current)
+        token, stale = pick_token(result["tokens"], current, held)
         if token or stale:
             return token, stale
     return "", []
@@ -428,8 +457,11 @@ def _report_failure(why: str, current: str) -> None:
 
 
 def harvest(visible: bool = False) -> bool:
-    """Open Outlook, read the token from localStorage, save it. True only
-    when a token that expires later than the current one was saved."""
+    """Open Outlook, read the token from localStorage, save it. Headless,
+    True only when a token that expires later than the current one was saved.
+    A visible run follows a sign-in, which can end the token in the file
+    before its expiry and can be to another account, so it takes any token
+    the page has, and the token already in the file is a success too."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -441,12 +473,15 @@ def harvest(visible: bool = False) -> bool:
         return False
 
     try:
-        current = current_token()
+        in_file = current_token()
     except (OSError, _ot().OwnerTrustError) as e:
         _log(f"The current token could not be read: {e}")
-        current = ""
-    if _expiry(current) <= time.time():
-        current = ""
+        in_file = ""
+    # `current` is a token that works, by what the core accepts.
+    works = (_expiry(in_file) > time.time()
+             and src.decode_jwt_payload(in_file).get("aud") in src.VALID_AUDIENCES)
+    current = in_file if works and not visible else ""
+    held = "" if visible else in_file
 
     token_found, stale, signed_out = "", [], False
     with sync_playwright() as p:
@@ -481,7 +516,7 @@ def harvest(visible: bool = False) -> bool:
                 try:
                     page.wait_for_url(
                         lambda u: "login.microsoftonline.com" in u or "login.live.com" in u,
-                        timeout=10000)
+                        timeout=REDIRECT_SECS * 1000)
                 except Exception:
                     pass
 
@@ -496,7 +531,7 @@ def harvest(visible: bool = False) -> bool:
 
             if not _at_sign_in(page):
                 _log("Extracting tokens from localStorage...")
-                token_found, stale = _read_tokens(page, current)
+                token_found, stale = _read_tokens(page, current, held)
             if stale and not token_found:
                 # Once, and by secret: a token the page gets after this stays.
                 _log("  Outlook still has the current token. Asking for a new one...")
@@ -507,7 +542,7 @@ def harvest(visible: bool = False) -> bool:
                 except Exception as e:
                     _log(f"Page load wait ended: {e}")
                 if not _at_sign_in(page):
-                    token_found, _ = _read_tokens(page, current)
+                    token_found, _ = _read_tokens(page, current, held)
             signed_out = _at_sign_in(page)
         except Exception as e:
             _log(f"Error: {e}")
@@ -524,14 +559,15 @@ def harvest(visible: bool = False) -> bool:
             _report_failure(why, current)
         return False
 
-    _, reason = validate_token(token_found)
-    path = src.token_file()
-    try:
-        save_token(path, token_found)
-    except (OSError, _ot().OwnerTrustError) as e:
-        _log(f"REFUSED to save the token: {e}")
-        return False
-    _log(f"Token saved to {path}: {reason}")
+    if token_found == in_file:
+        _log("The sign-in works. Outlook still has the token that is in use, so it stays.")
+    else:
+        try:
+            save_token(src.token_file(), token_found)
+        except (OSError, _ot().OwnerTrustError) as e:
+            _log(f"REFUSED to save the token: {e}")
+            return False
+        _log(f"Token saved: {validate_token(token_found)[1]}")
 
     sso_days = check_sso_cookie_expiry()
     if sso_days is not None:
